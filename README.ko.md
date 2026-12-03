@@ -44,7 +44,7 @@ cloud-init 파일 하나로 일반 Debian 13 EC2 인스턴스를 Proxmox VE 9 �
 ## 요구 사항
 
 - **하드웨어 가상화를 지원하는 인스턴스 타입**
-  - 중첩 가상화: C7i, M7i, R7i, C8i, M8i, R8i, I7i, X8i 계열과 flex 변형.
+  - 중첩 가상화: C7i, M7i, R7i, C8i, M8i, R8i, I7i, I7ie, X8i 계열과 flex 변형.
     리전별 지원 여부는
     `aws ec2 describe-instance-types --filters Name=processor-info.supported-features,Values=nested-virtualization`
     로 확인합니다.

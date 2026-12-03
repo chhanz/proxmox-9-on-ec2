@@ -44,7 +44,7 @@ five minutes.
 ## Requirements
 
 - **Instance type** with hardware virtualization:
-  - Nested virtualization: C7i, M7i, R7i, C8i, M8i, R8i, I7i, X8i families and their
+  - Nested virtualization: C7i, M7i, R7i, C8i, M8i, R8i, I7i, I7ie, X8i families and their
     flex variants. Check your Region with
     `aws ec2 describe-instance-types --filters Name=processor-info.supported-features,Values=nested-virtualization`.
   - Bare metal (`*.metal*`) also works and is recommended by AWS for
