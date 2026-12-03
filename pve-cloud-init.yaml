@@ -1,0 +1,136 @@
+#cloud-config
+# Proxmox VE 9 on Amazon EC2 (Debian 13 AMI). See README.md.
+hostname: pve
+fqdn: pve.lab.internal
+manage_etc_hosts: false
+ssh_pwauth: false
+
+packages: [curl]
+
+apt:
+  debconf_selections:
+    postfix: |
+      postfix postfix/main_mailer_type select Local only
+      postfix postfix/mailname string pve.lab.internal
+
+write_files:
+  - path: /var/lib/cloud/scripts/per-boot/pve-install.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Milestones/errors: journalctl -t pve-install (also on serial console)
+      # Full output:       /var/log/pve-install.log
+      LOG=/var/log/pve-install.log
+      exec >>"$LOG" 2>&1
+      set -Eeuxo pipefail
+      sysctl -qw kernel.printk_devkmsg=on
+
+      klog() { local pri=$1; shift; printf '<%s>pve-install: %s\n' "$pri" "$*" >/dev/kmsg; }
+      mark() { echo "=== $* ==="; klog 13 "$*"; }
+      warn() { echo "!!! $* !!!"; klog 12 "WARN $*"; }
+      fail() { echo "!!! $* !!!"; klog 11 "FAIL $*"; }
+      dump() { tail -n "${1:-30}" "$LOG" | while IFS= read -r l; do klog 11 "| $l"; done || true; }
+      die()  { { set +x; } 2>/dev/null; fail "$*"; dump 30; exit 1; }
+      on_err() { { set +x; } 2>/dev/null; fail "rc=$1 line=$2: $3"; dump 30; }
+      trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+
+      has_src() { grep '^source /etc/network/interfaces.d/\*' /etc/network/interfaces >/dev/null 2>&1; }
+      ensure_src() { has_src || echo 'source /etc/network/interfaces.d/*' >>/etc/network/interfaces; }
+      vnet_up() { ip -br addr show vnat0 2>/dev/null | grep '10.100.200.1/' >/dev/null; }
+
+      export DEBIAN_FRONTEND=noninteractive
+      APT="apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+      mark "[boot] $(date -Is) kernel=$(uname -r)"
+
+      # Hostname must resolve to the current private IP (keep the token out of the trace)
+      { set +x; } 2>/dev/null
+      TOKEN=$(curl -sfX PUT http://169.254.169.254/latest/api/token \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+      IP=$(curl -sf -H "X-aws-ec2-metadata-token: $TOKEN" \
+        http://169.254.169.254/latest/meta-data/local-ipv4)
+      unset TOKEN
+      set -x
+      printf '127.0.0.1 localhost\n%s pve.lab.internal pve\n::1 localhost ip6-localhost ip6-loopback\n' \
+        "$IP" >/etc/hosts
+
+      if [ -f /var/lib/pve-install.done ]; then
+        if vnet_up; then mark "[done] already installed, vnat0 up"
+        else warn "[done] vnat0 is not up (check /etc/network/interfaces source line)"; fi
+        exit 0
+      fi
+
+      dpkg --configure -a
+
+      if ! uname -r | grep -q -- '-pve$'; then
+        mark "[stage1] repo + PVE kernel"
+        # The AMI has no grub-pc install device; grub-pc postinst fails without it
+        ROOTDISK=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+        echo "grub-pc grub-pc/install_devices multiselect $ROOTDISK" | debconf-set-selections
+        curl -fsSL -o /usr/share/keyrings/proxmox-archive-keyring.gpg \
+          https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg
+        echo "136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45  /usr/share/keyrings/proxmox-archive-keyring.gpg" \
+          | sha256sum -c -
+        printf '%s\n' 'Types: deb' 'URIs: http://download.proxmox.com/debian/pve' 'Suites: trixie' \
+          'Components: pve-no-subscription' 'Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg' \
+          >/etc/apt/sources.list.d/pve-install-repo.sources
+        $APT update
+        $APT full-upgrade
+        $APT install proxmox-default-kernel
+
+        AUDIT=$(dpkg --audit)
+        if [ -n "$AUDIT" ]; then echo "$AUDIT"; die "[stage1] dpkg not clean, NOT rebooting"; fi
+        mark "[stage1] done, next boot: $(grep -m1 -o 'vmlinuz-[^ ]*' /boot/grub/grub.cfg)"
+        systemctl reboot
+        exit 0
+      fi
+
+      mark "[stage2] proxmox-ve packages"
+      # SDN uses dnsmasq@<zone>; the default instance would fail on port 53
+      systemctl mask dnsmasq.service
+      $APT install proxmox-ve postfix open-iscsi chrony dnsmasq iptables
+      systemctl enable networking
+
+      for f in $(grep -l '^URIs: https://enterprise.proxmox.com' /etc/apt/sources.list.d/*.sources || true); do
+        sed -i '/^Enabled:/d; /^Types:/a Enabled: no' "$f"
+        mark "[stage2] disabled subscription repo $(basename "$f")"
+      done
+      $APT update
+
+      OLD=$(dpkg -l 'linux-image-*' os-prober 2>/dev/null | awk '/^ii/{print $2}' || true)
+      [ -n "$OLD" ] && $APT purge $OLD
+      update-grub
+
+      mkdir -p /etc/chrony/sources.d
+      echo 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' >/etc/chrony/sources.d/aws.sources
+      systemctl restart chrony
+
+      mark "[stage2] SDN NAT 10.100.200.0/24"
+      [ -f /etc/network/interfaces ] || printf 'auto lo\niface lo inet loopback\n' >/etc/network/interfaces
+      echo 'net.ipv4.ip_forward=1' >/etc/sysctl.d/99-pve-nat.conf
+      sysctl --system
+
+      pvesh create /cluster/sdn/zones --zone vmnat --type simple --dhcp dnsmasq --ipam pve
+      pvesh create /cluster/sdn/vnets --vnet vnat0 --zone vmnat
+      pvesh create /cluster/sdn/vnets/vnat0/subnets --type subnet --subnet 10.100.200.0/24 \
+        --gateway 10.100.200.1 --snat 1 \
+        --dhcp-range start-address=10.100.200.100,end-address=10.100.200.200 \
+        --dhcp-dns-server 169.254.169.253
+
+      # A pending interfaces.new (from ifupdown2) would overwrite the source line on apply.
+      # pvesh reloads asynchronously, so run ifreload here and check the result.
+      if [ -f /etc/network/interfaces.new ]; then mv -f /etc/network/interfaces.new /etc/network/interfaces; fi
+      ensure_src
+      pvesh set /cluster/sdn
+      sleep 5
+      if [ -f /etc/network/interfaces.new ]; then mv -f /etc/network/interfaces.new /etc/network/interfaces; fi
+      ensure_src
+      ifreload -a || { warn "[stage2] ifreload failed once, retrying"; sleep 5; ifreload -a; }
+
+      has_src || die "[stage2] source line missing in /etc/network/interfaces"
+      vnet_up || die "[stage2] vnat0 is not up"
+      iptables -t nat -S POSTROUTING | grep '10.100.200.0/24' >/dev/null || die "[stage2] SNAT rule missing"
+
+      touch /var/lib/pve-install.done
+      mark "[summary] $(pveversion | cut -d' ' -f1) kernel=$(uname -r)"
+      mark "[summary] vnat0=$(ip -br -4 addr show vnat0 | awk '{print $3}') snat=ok dhcp=$(systemctl is-active dnsmasq@vmnat)"
+      mark "install complete"
